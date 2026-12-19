@@ -2,6 +2,8 @@
 
 Windows 本地桌面程序：读取导出的订单 Excel → 筛选「已发货」订单 → 用 Playwright 有头浏览器批量到承运商官网查询物流轨迹 → 找出**只有面单已创建、没有后续物流更新**的异常单并导出。需要时可接入 Haloo POD 订单查询助手（Chrome / Edge 扩展），自动补全 POD 订单信息并导出合并表格。
 
+仓库：<https://github.com/yunyanyuweiji/order-tracker> ｜ 安装包下载：<https://github.com/yunyanyuweiji/order-tracker/releases>
+
 ![浅色界面](docs/ui-light.png)
 
 <details>

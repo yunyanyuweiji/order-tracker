@@ -32,8 +32,8 @@ Windows 本地桌面程序：读取导出的订单 Excel → 筛选「已发货�
 - 系统：Windows 10 / 11（64 位）。
 - 浏览器：已安装 Google Chrome 或 Microsoft Edge（Playwright 使用系统浏览器，不额外打包内核）。
 - 从 Releases 下载对应版本的安装包，例如：
-  - `物流异常单查询_Setup_v1.22.0.exe`（最新版）
-  - 历史版本 `v1.19.0`、`v1.20.0`、`v1.21.1` 安装包同样发布在 Releases 中。
+  - `OrderTracker_Setup_v1.22.0.exe`（最新版；Release 资产用 ASCII 文件名，安装后程序仍为「物流异常单查询」）
+  - 历史版本 `OrderTracker_Setup_v1.19.0.exe`、`OrderTracker_Setup_v1.20.0.exe`、`OrderTracker_Setup_v1.21.1.exe` 同样发布在 Releases 中。
 - 若从源码运行：Python 3.12，`pip install -r requirements.txt`，执行 `python main.py` 或 `run.bat`。
 
 ### 使用步骤

@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "Haloo POD 订单查询助手",
+  "version": "1.8.0",
+  "description": "输入物流单号（一次 100 个、可从文件导入），后台静默在 Haloo POD 订单列表里查询（自动把每页调到 100 条，一次查完），抓取物流单号/商户订单号/创建时间/店铺/工厂，一键复制或批量导出 Excel；v1.8.0 起支持本地桥，可被「物流异常单查询」桌面程序自动调用批量查询并回传结果。",
+  "permissions": [
+    "storage",
+    "scripting",
+    "activeTab",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://*.hailaopod.com/*",
+    "https://hailaopod.com/*",
+    "https://*.hallaopod.com/*",
+    "https://hallaopod.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "订单查询助手（点击打开/关闭面板）",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.hailaopod.com/*",
+        "https://hailaopod.com/*",
+        "https://*.hallaopod.com/*",
+        "https://hallaopod.com/*"
+      ],
+      "js": [
+        "content/parse.js",
+        "content/xlsx.js",
+        "content/content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ]
+}

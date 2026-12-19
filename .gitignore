@@ -1,0 +1,45 @@
+# 构建与分发产物（不纳入版本控制）
+build/
+dist/
+*.exe
+*.msi
+*.zip
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+
+# 日志与临时文件
+*.log
+logs/
+*.tmp
+*.bak
+*.swp
+*~
+
+# 本地数据与敏感配置（运行时不应提交）
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*.xlsx
+*.xls
+*.csv
+data/
+local_data/
+
+# 本地自测 / 调试脚本（不进公开仓库）
+scripts/
+debug_*.py
+/error_*.png
+
+# 系统文件
+.DS_Store
+Thumbs.db

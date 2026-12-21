@@ -76,6 +76,14 @@ class Engine:
         # 每家的批次队列（USPS 可以多个浏览器共享同一个队列）
         self._batch_queues: Dict[str, "queue.Queue"] = {}
         self._usps_checked = 0
+        # 失败补查一轮：_retry_round=1 时 _push 用新结果替换初轮结果；
+        # _manual_skipped 记录人工主动点「跳过」的单号，不参与补查。
+        self._retry_round = 0
+        self._retry_done = 0
+        self._retry_total = 0
+        self._result_pos: Dict[int, int] = {}
+        self._manual_skipped: set = set()
+        self._label_prefix = "任务"
         # v20：每张 page 的控制台 CORS 报错时间（页面白屏时用来识别 USPS 风控）
         self._cors_pages: set = set()
         self._cors_hits: Dict[int, float] = {}
@@ -141,69 +149,44 @@ class Engine:
 
             self._emit("log", {"level": "info", "text": f"共 {len(jobs)} 个单号，开始查询…"})
             if groups:
-                parts: List[str] = []
-                batch_queues: Dict[str, "queue.Queue"] = {}
-                for key, group in groups.items():
-                    carrier = carriers.get(key)
-                    batches = split_batches(key, carrier.label, group, carrier.batch_limit)
-                    batch_queues[key] = queue.Queue()
-                    for batch in batches:
-                        batch_queues[key].put(batch)
-                    parts.append(f"{carrier.label} {len(group)} 单 / {len(batches)} 批")
-                others = [k for k in groups if k != "usps"]
-                workers = min(max(1, settings.concurrency), max(1, len(others)))
-                self._emit(
-                    "log",
-                    {
-                        "level": "info",
-                        "text": "按承运商分组：" + "、".join(parts) + f"；同时查 {max(workers, 1 if 'usps' in groups else 0)} 家",
-                    },
-                )
-                self._batch_queues = batch_queues
-                slots = iter(range(1, len(groups) + max(1, settings.usps_concurrency) + 4))
-
-                if "usps" in groups:
-                    n_usps = max(1, min(3, int(settings.usps_concurrency)))
-                    if n_usps > 1:
-                        self._emit(
-                            "log",
-                            {
-                                "level": "info",
-                                "text": (
-                                    f"USPS 通道：{n_usps} 个浏览器并发（单 IP，触发验证码会弹人工提示）"
-                                ),
-                            },
-                        )
-                    for i in range(n_usps):
-                        t = threading.Thread(
-                            target=self._usps_worker,
-                            args=(batch_queues["usps"], labels, settings, next(slots), f"任务-U{i + 1}"),
-                            name=f"usps-{i + 1}",
-                            daemon=True,
-                        )
-                        threads.append(t)
-                        t.start()
-
-                if others:
-                    pool: "queue.Queue[str]" = queue.Queue()
-                    for key in others:
-                        pool.put(key)
-                    for _i in range(workers):
-                        t = threading.Thread(
-                            target=self._carrier_worker,
-                            args=(pool, groups, labels, settings, next(slots)),
-                            name=f"lane-{_i + 1}",
-                            daemon=True,
-                        )
-                        threads.append(t)
-                        t.start()
+                threads = self._start_lanes(groups, labels, settings, label_prefix="任务", first_round=True)
 
             self._emit("state", {"state": "running"})
-            for t in threads:
-                while t.is_alive():
-                    t.join(0.2)
-                    if self._stop.is_set():
-                        stopped = True
+            stopped = self._join_workers(threads) or stopped
+
+            # 失败补查（方案 B）：初轮全部结束后，对所有「查询失败」的单号
+            # 再跑一轮（人工主动跳过的除外，没有承运商/单号的不算）。
+            if not stopped and not self._stop.is_set() and not self.error:
+                retry_jobs = self._collect_retry_jobs()
+                if retry_jobs:
+                    self._emit(
+                        "log",
+                        {
+                            "level": "warn",
+                            "text": f"失败补查：共有 {len(retry_jobs)} 个单号查询失败，开始补查（只补一轮）…",
+                        },
+                    )
+                    retry_groups: Dict[str, List[OrderJob]] = {}
+                    retry_labels: Dict[str, str] = {}
+                    for job in retry_jobs:
+                        carrier = carriers.get(job.carrier)
+                        retry_groups.setdefault(carrier.key, []).append(job)
+                        retry_labels[carrier.key] = carrier.label
+                    with self._lock:
+                        self._retry_round = 1
+                        self._retry_done = 0
+                        self._retry_total = len(retry_jobs)
+                        self._usps_checked = 0
+                    try:
+                        retry_threads = self._start_lanes(
+                            retry_groups, retry_labels, settings,
+                            label_prefix="补查", first_round=False,
+                        )
+                        threads.extend(retry_threads)
+                        stopped = self._join_workers(retry_threads) or stopped
+                    finally:
+                        with self._lock:
+                            self._retry_round = 0
         except Stopped:
             stopped = True
         except Exception as exc:  # noqa: BLE001
@@ -227,6 +210,114 @@ class Engine:
                     "error": self.error,
                 },
             )
+
+    # ------------------------------------------------------------ 通道调度 / 失败补查
+    def _start_lanes(
+        self,
+        groups: Dict[str, List[OrderJob]],
+        labels: Dict[str, str],
+        settings: Settings,
+        label_prefix: str = "任务",
+        first_round: bool = True,
+    ) -> List[threading.Thread]:
+        """按承运商分组建队列、起线程；初轮与补查轮共用。"""
+        self._label_prefix = label_prefix
+        parts: List[str] = []
+        batch_queues: Dict[str, "queue.Queue"] = {}
+        for key, group in groups.items():
+            carrier = carriers.get(key)
+            batches = split_batches(key, carrier.label, group, carrier.batch_limit)
+            q: "queue.Queue" = queue.Queue()
+            for batch in batches:
+                q.put(batch)
+            batch_queues[key] = q
+            parts.append(f"{carrier.label} {len(group)} 单 / {len(batches)} 批")
+        others = [k for k in groups if k != "usps"]
+        workers = min(max(1, settings.concurrency), max(1, len(others)))
+        self._emit(
+            "log",
+            {
+                "level": "info",
+                "text": ("按承运商分组：" if first_round else "补查分组：")
+                + "、".join(parts)
+                + f"；同时查 {max(workers, 1 if 'usps' in groups else 0)} 家",
+            },
+        )
+        self._batch_queues = batch_queues
+        slots = iter(range(1, len(groups) + max(1, int(settings.usps_concurrency)) + 4))
+        threads: List[threading.Thread] = []
+
+        if "usps" in groups:
+            n_usps = max(1, min(3, int(settings.usps_concurrency)))
+            if first_round and n_usps > 1:
+                self._emit(
+                    "log",
+                    {
+                        "level": "info",
+                        "text": (
+                            f"USPS 通道：{n_usps} 个浏览器并发（单 IP，触发验证码会弹人工提示）"
+                        ),
+                    },
+                )
+            for i in range(n_usps):
+                t = threading.Thread(
+                    target=self._usps_worker,
+                    args=(
+                        batch_queues["usps"], labels, settings, next(slots),
+                        f"{label_prefix}-U{i + 1}",
+                    ),
+                    name=f"usps-{label_prefix}-{i + 1}",
+                    daemon=True,
+                )
+                threads.append(t)
+                t.start()
+
+        if others:
+            pool: "queue.Queue[str]" = queue.Queue()
+            for key in others:
+                pool.put(key)
+            for _i in range(workers):
+                t = threading.Thread(
+                    target=self._carrier_worker,
+                    args=(pool, groups, labels, settings, next(slots)),
+                    name=f"lane-{label_prefix}-{_i + 1}",
+                    daemon=True,
+                )
+                threads.append(t)
+                t.start()
+        return threads
+
+    def _join_workers(self, threads: List[threading.Thread]) -> bool:
+        stopped = False
+        for t in threads:
+            while t.is_alive():
+                t.join(0.2)
+                if self._stop.is_set():
+                    stopped = True
+        return stopped
+
+    def _collect_retry_jobs(self) -> List[OrderJob]:
+        """收集需要补查（只补一轮）的失败单号。"""
+        with self._lock:
+            if len(self.results) != self._total:
+                return []
+            outcomes = list(self.results)
+        retry: List[OrderJob] = []
+        seen: set = set()
+        for outcome in sorted(outcomes, key=lambda o: o.job.index):
+            job = outcome.job
+            if outcome.verdict != "failed":
+                continue
+            if job.index in self._manual_skipped or job.index in seen:
+                continue
+            if not job.tracking_no:
+                continue
+            carrier = carriers.get(job.carrier)
+            if carrier is None or not carrier.enabled:
+                continue
+            retry.append(job)
+            seen.add(job.index)
+        return retry
 
     # ------------------------------------------------------------ CORS 监听（v20）
     def _attach_console_hook(self, page) -> None:
@@ -273,7 +364,7 @@ class Engine:
     def _carrier_worker(self, pool: "queue.Queue[str]", groups, labels, settings: Settings, slot: int) -> None:
         """一家承运商一个通道：批量查完这家再取下一家，最多 concurrency 家并行。"""
         session = None
-        label = f"任务-{slot}"
+        label = f"{self._label_prefix}-{slot}"
         try:
             session, _page = self._open_session(settings, slot, label)
             while not self._stop.is_set():
@@ -379,7 +470,12 @@ class Engine:
                     self._usps_checked += len(batch)
                     checked = self._usps_checked
                 every = lane.cooldown_every
-                if every and checked % every < len(batch):
+                if (
+                    every
+                    and checked % every < len(batch)
+                    and not batch_queue.empty()
+                    and not self._stop.is_set()
+                ):
                     secs = rand_between(lane.cooldown)
                     self._emit(
                         "log",
@@ -391,7 +487,7 @@ class Engine:
                             ),
                         },
                     )
-                    self._sleep(secs)
+                    self._usps_cooldown_sleep(batch_queue, secs)
         except Stopped:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -400,6 +496,22 @@ class Engine:
         finally:
             if session is not None:
                 session.close()
+
+    def _usps_cooldown_sleep(self, batch_queue: "queue.Queue", seconds: float) -> None:
+        """USPS 冷却：队列没有剩余批次时立刻结束；停止/暂停可打断。"""
+        end = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            if self._stop.is_set():
+                raise Stopped()
+            if self._pause.is_set():
+                self._wait_if_paused()
+                continue
+            if batch_queue.empty():
+                return
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.25, remaining))
 
     def _note_fn(self, carrier, label: str):
         prefix = f"[{label}] " if label else ""
@@ -423,6 +535,9 @@ class Engine:
                 "index": batch.index,
                 "total": batch.total,
                 "count": len(batch),
+                "retry": bool(self._retry_round),
+                "retry_done": self._retry_done,
+                "retry_total": self._retry_total,
             },
         )
         self._emit(
@@ -436,6 +551,7 @@ class Engine:
         parsed: Dict[str, list] = {}
         note = ""
         blocked = False       # 本批被验证码挡住、用户选择了"跳过"
+        human_skipped = False  # 人工主动点了跳过（补查时不参与）
         giveup = False        # 重试用尽，直接放弃本批（不弹黄条）
         for attempt in range(1, settings.max_retries + 1):
             if self._stop.is_set():
@@ -493,6 +609,11 @@ class Engine:
                 resolved = self._human_resolve(
                     page, carrier, reason, settings, label, numbers=numbers, session=session
                 )
+                if resolved == "skip":
+                    note = "人工处理后仍读不到轨迹，这批跳过"
+                    blocked = True
+                    human_skipped = True
+                    break
                 if not resolved:
                     note = "人工处理后仍读不到轨迹，这批跳过"
                     blocked = True
@@ -586,6 +707,9 @@ class Engine:
                         ),
                     },
                 )
+            if human_skipped:
+                with self._lock:
+                    self._manual_skipped.update(job.index for job in missing)
             for job in missing:
                 events: list = []
                 self._push(
@@ -698,19 +822,60 @@ class Engine:
         self._push(outcome, "")
 
     def _push(self, outcome: TrackOutcome, label: str) -> bool:
-        """记一条结果并通知界面；返回是否异常单。"""
+        """记一条结果并通知界面；返回是否异常单。补查轮用新结果替换初轮结果。"""
+        job_index = outcome.job.index
         with self._lock:
-            self.results.append(outcome)
-            self._done = len(self.results)
-            n = self._done
-        self._emit("row_done", {"n": n, "total": self._total, "outcome": outcome, "task": label})
+            if self._retry_round:
+                pos = self._result_pos.get(job_index)
+                if pos is None:
+                    self._result_pos[job_index] = len(self.results)
+                    self.results.append(outcome)
+                else:
+                    self.results[pos] = outcome
+                self._done = len(self.results)
+                self._retry_done += 1
+                n = self._done
+                retry_done = self._retry_done
+                retry_total = self._retry_total
+                is_retry = True
+            else:
+                self._result_pos[job_index] = len(self.results)
+                self.results.append(outcome)
+                self._done = len(self.results)
+                n = self._done
+                retry_done = 0
+                retry_total = 0
+                is_retry = False
+        if is_retry:
+            self._emit(
+                "row_updated",
+                {
+                    "n": n,
+                    "total": self._total,
+                    "outcome": outcome,
+                    "task": label,
+                    "retry_done": retry_done,
+                    "retry_total": retry_total,
+                },
+            )
+        else:
+            self._emit("row_done", {"n": n, "total": self._total, "outcome": outcome, "task": label})
         return outcome.is_anomaly
 
     def _handle_one(self, session, job: OrderJob, settings: Settings, lane: LanePolicy, label: str):
         """查一个单号：发进度 → 查 → 记结果 → 按通道节奏歇一下。"""
         with self._lock:
             done = self._done
-        self._emit("row_start", {"n": done, "total": self._total, "job": job, "task": label})
+            retry = bool(self._retry_round)
+            retry_done = self._retry_done
+            retry_total = self._retry_total
+        self._emit(
+            "row_start",
+            {
+                "n": done, "total": self._total, "job": job, "task": label,
+                "retry": retry, "retry_done": retry_done, "retry_total": retry_total,
+            },
+        )
         try:
             outcome = self._track_one(session, job, settings, lane, label)
         except Stopped:
@@ -819,6 +984,11 @@ class Engine:
                 self._emit("log", {"level": "warn", "text": f"[{label}] 需要人工处理：{reason}"})
                 resolved = self._human_resolve(page, carrier, reason, settings, label,
                                                session=session)
+                if resolved == "skip":
+                    note = "人工处理后仍读不到轨迹，已跳过该单"
+                    with self._lock:
+                        self._manual_skipped.add(job.index)
+                    break
                 if not resolved:
                     note = "人工处理后仍读不到轨迹，已跳过该单"
                     break
@@ -1112,7 +1282,8 @@ class Engine:
         返回：
           "ok"     = 验证过了，结果已经在页面上（直接解析）
           "refill" = 验证过了，但页面没有结果（重新输入单号再查一次）
-          ""       = 用户跳过 / 多轮仍不通过
+          "skip"   = 用户主动点了「跳过」
+          ""       = 多轮仍不通过
         """
         prefix = f"[{label}] " if label else ""
         windows = session.windows if session is not None else None
@@ -1122,7 +1293,7 @@ class Engine:
                 hint, rnd, settings.max_human_rounds, label=label, page=page, windows=windows
             )
             if action == "skip":
-                return ""
+                return "skip"
             page.wait_for_timeout(800)
             # 结果优先：哪怕验证码框还飘在上面，只要拿到轨迹就立刻收下
             try:

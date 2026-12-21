@@ -46,7 +46,7 @@ except Exception:  # noqa: BLE001
 ctk.set_default_color_theme("blue")
 
 # 打包日期 + 关键功能，写在标题栏右侧；用户贴截图时能直接看出是哪一版
-BUILD_TAG = "v22.0.0 · 2026-12-19 · 本地桥 / POD 联动 / Premium Soft UI"
+BUILD_TAG = "v23.0.0 · 2026-12-21 · 本地桥 / POD 联动 / Premium Soft UI"
 
 
 def _resource_path(name: str) -> str:
@@ -1293,7 +1293,7 @@ class App(_Root):
             self.pod_state_label.configure(text="POD 已返回")
             self.pod_hint_label.configure(
                 text=f"POD 查询完成：返回 {len(self.pod_rows)} 行订单，未查到 {len(missing)} 个单号。"
-                     f"点「导出合并表格」保存合并结果。"
+                     f"点「导出合并表格」保存（原异常表 + 订单分表）。"
             )
             self._append_log(
                 f"POD 查询完成：返回 {len(self.pod_rows)} 行订单，未查到 {len(missing)} 个单号", "ok"
@@ -1302,7 +1302,7 @@ class App(_Root):
             self.pod_state_label.configure(text="POD 无结果")
             error = str(payload.get("error") or "没有查到结果")
             self.pod_hint_label.configure(
-                text=f"POD 没有返回订单（{error}）。仍可点「导出合并表格」导出异常单，POD 列会留空。"
+                text=f"POD 没有返回订单（{error}）。仍可点「导出合并表格」导出异常单，订单分表只会是表头。"
             )
             self._append_log(f"POD 没有查到结果：{error}", "warn")
         for err in errors[:3]:
@@ -1463,6 +1463,17 @@ class App(_Root):
 
         if kind == "batch_start":
             total = payload.get("count", 0)
+            if payload.get("retry"):
+                self.progress.set(
+                    payload.get("retry_done", 0) / max(payload.get("retry_total", 1), 1)
+                )
+                self.progress_label.configure(
+                    text=(
+                        f"失败补查 {payload.get('retry_done', 0)} / {payload.get('retry_total', 0)}  ·  "
+                        f"正在批量查询 {payload.get('label', '')} 第 {payload.get('index', 1)}/{payload.get('total', 1)} 批（{total} 个单号）"
+                    )
+                )
+                return
             self.progress.set(len(self.results) / max(self.total_jobs, 1))
             self.progress_label.configure(
                 text=(
@@ -1477,11 +1488,22 @@ class App(_Root):
             n, total = payload["n"], payload["total"]
             task = payload.get("task", "")
             prefix = f"[{task}] " if task else ""
-            # 并发的几条通道各自报进度，所以进度条按"已完成数"走，不看通道自己的 n
-            self.progress.set(len(self.results) / max(total, 1))
-            self.progress_label.configure(
-                text=f"{len(self.results)} / {total}  ·  {prefix}正在查 {job.tracking_no or '（无单号）'}"
-            )
+            if payload.get("retry"):
+                self.progress.set(
+                    payload.get("retry_done", 0) / max(payload.get("retry_total", 1), 1)
+                )
+                self.progress_label.configure(
+                    text=(
+                        f"失败补查 {payload.get('retry_done', 0)} / {payload.get('retry_total', 0)}  ·  "
+                        f"{prefix}正在查 {job.tracking_no or '（无单号）'}"
+                    )
+                )
+            else:
+                # 并发的几条通道各自报进度，所以进度条按"已完成数"走，不看通道自己的 n
+                self.progress.set(len(self.results) / max(total, 1))
+                self.progress_label.configure(
+                    text=f"{len(self.results)} / {total}  ·  {prefix}正在查 {job.tracking_no or '（无单号）'}"
+                )
             label = job.carrier.upper() if job.carrier else "未识别"
             self._append_log(f"{prefix}[{n}/{total}] {label}  {job.tracking_no or '（无单号）'}", "info")
             return
@@ -1502,6 +1524,45 @@ class App(_Root):
                     "err" if outcome.verdict == "label_only" else "warn"
                 )
             self._append_log(f"{prefix}   → {text}（{len(outcome.events)} 条轨迹，{outcome.elapsed:.1f}s）", level)
+            self._refresh_summary(total)
+            self._refresh_pod_buttons()
+            return
+
+        if kind == "row_updated":
+            outcome = payload["outcome"]
+            total = payload["total"]
+            task = payload.get("task", "")
+            prefix = f"[{task}] " if task else ""
+            idx = next(
+                (i for i, o in enumerate(self.results) if o.job.index == outcome.job.index),
+                None,
+            )
+            if idx is None:
+                self.results.append(outcome)
+            else:
+                self.results[idx] = outcome
+            retry_done = payload.get("retry_done", 0)
+            retry_total = payload.get("retry_total", 0)
+            self.progress.set(retry_done / max(retry_total, 1))
+            self.progress_label.configure(
+                text=(
+                    f"失败补查 {retry_done} / {retry_total}  ·  "
+                    f"{prefix}{outcome.job.tracking_no or '（无单号）'}"
+                )
+            )
+            if outcome.review:
+                text = "待复核：只有面单类记录，但轨迹不止一条"
+                level = "warn"
+            else:
+                text = VERDICT_TEXT.get(outcome.verdict, outcome.verdict)
+                level = "ok" if outcome.verdict in ("moving", "delivered") else (
+                    "err" if outcome.verdict == "label_only" else "warn"
+                )
+            self._append_log(
+                f"{prefix}【补查 {retry_done}/{retry_total}】{outcome.job.tracking_no} → {text}"
+                f"（{len(outcome.events)} 条轨迹，{outcome.elapsed:.1f}s）",
+                level,
+            )
             self._refresh_summary(total)
             self._refresh_pod_buttons()
             return
@@ -1729,15 +1790,18 @@ class App(_Root):
             return
 
         self._append_log(
-            f"已导出合并表格：{path}（合并 {counts['合并行']} 行，异常单 {counts['异常单']} 单，"
+            f"已导出合并表格：{path}（异常单 {counts['异常单']} 行，待复核 {counts['待复核']} 行，"
+            f"全部结果 {counts['全部结果']} 行，订单分表 {counts['订单']} 行；"
             f"POD 命中 {counts['匹配单号']} 个单号，未查到 {counts['未查到']} 个单号）",
             "ok",
         )
         if show_message(
             self, "success", "导出成功",
             f"文件已保存：\n{path}\n\n"
-            f"合并行：{counts['合并行']} 行\n异常单：{counts['异常单']} 单\n"
-            f"POD 命中：{counts['匹配单号']} 个单号\nPOD 未查到：{counts['未查到']} 个单号\n\n"
+            f"异常单：{counts['异常单']} 行\n待复核：{counts['待复核']} 行\n"
+            f"全部结果：{counts['全部结果']} 行\n订单（POD 分表）：{counts['订单']} 行\n"
+            f"POD 命中：{counts['匹配单号']} 个单号\n"
+            f"POD 未查到：{counts['未查到']} 个单号（只保留在异常单里）\n\n"
             "要打开所在文件夹吗？",
             ask=True,
         ):

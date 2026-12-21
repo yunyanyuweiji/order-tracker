@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
 # 当前程序版本（用于和远程 Release 比较）。改版本时记得同步 ui.BUILD_TAG。
-APP_VERSION = "1.22.0"
+APP_VERSION = "1.23.0"
 
 GITHUB_REPO = "yunyanyuweiji/order-tracker"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"

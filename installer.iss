@@ -7,15 +7,16 @@
 ;    2. 先跑 build.bat 生成 dist\物流异常单查询\（里面有 物流异常单查询.exe 和 _internal）
 ;    3. 双击 build_setup.bat（会自动找 ISCC.exe 编译本脚本）
 ;       或者手动：用 Inno Setup Compiler 打开本文件 → Build → Compile
-;    4. 产物在 dist\安装包\物流异常单查询_Setup_v1.22.0.exe
+;    4. 产物在 dist\安装包\物流异常单查询_Setup_v1.23.0.exe
 ;
 ;  要发版更新时只改两处：MyAppVersion（版本号）+ 重新编译。
+;  v1.23.0：失败自动补查一轮 + USPS 尾部冷却修复 + POD 订单独立分表（原三表保留）。
 ;  v1.22.0：GitHub Releases 自动更新（手动确认安装） + UI 右下角版本号/更新徽标。
 ;  v1.21.1 起安装目录附带 pod_extension\（Haloo POD 桥接插件 v1.8.0+ 及安装说明）。
 ; ============================================================================
 
 #define MyAppName "物流异常单查询"
-#define MyAppVersion "1.22.0"
+#define MyAppVersion "1.23.0"
 #define MyAppPublisher "Order Tracker"
 #define MyAppExeName "物流异常单查询.exe"
 
@@ -34,7 +35,7 @@ DisableDirPage=no
 ; 卸载信息显示在"应用和功能"里
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName} {#MyAppVersion}
-; 输出：dist\安装包\物流异常单查询_Setup_v1.22.0.exe
+; 输出：dist\安装包\物流异常单查询_Setup_v1.23.0.exe
 OutputDir=dist\安装包
 OutputBaseFilename={#MyAppName}_Setup_v{#MyAppVersion}
 Compression=lzma2/max

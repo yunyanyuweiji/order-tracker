@@ -1,6 +1,6 @@
 # 物流异常单查询（Order Tracker）
 
-Windows 本地桌面程序：读取导出的订单 Excel → 筛选「已发货」订单 → 用 Playwright 有头浏览器批量到承运商官网查询物流轨迹 → 找出**只有面单已创建、没有后续物流更新**的异常单并导出。需要时可接入 Haloo POD 订单查询助手（Chrome / Edge 扩展），自动补全 POD 订单信息并导出合并表格。
+Windows 本地桌面程序：读取导出的订单 Excel → 筛选「已发货」订单 → 用 Playwright 有头浏览器批量到承运商官网查询物流轨迹 → 找出**只有面单已创建、没有后续物流更新**的异常单并导出；全部查完后会自动补查一轮失败单号。需要时可接入 Haloo POD 订单查询助手（Chrome / Edge 扩展），自动补全 POD 订单信息并导出合并表格。
 
 仓库：<https://github.com/yunyanyuweiji/order-tracker> ｜ 安装包下载：<https://github.com/yunyanyuweiji/order-tracker/releases>
 
@@ -25,7 +25,7 @@ Windows 本地桌面程序：读取导出的订单 Excel → 筛选「已发货�
 - **POD 联动**（新增 3 个按钮）：
   1. `连接 POD`：启动本地桥（`127.0.0.1:47821–47830`）并检测 Haloo POD 插件版本；不满足要求时弹窗提示联系管理员获取最新插件。
   2. `POD 自动查询`：仅在本地桥连接且插件版本通过后出现；把已查出的异常单号交给浏览器插件，在 Haloo POD 中查询订单信息，超过 100 个自动分批。
-  3. `导出合并表格`：在 POD 结果返回后出现；把 POD 订单信息与物流异常查询结果按物流单号合并到**一张工作表**（前 9 列保持公司模板列位）。
+  3. `导出合并表格`：在 POD 结果返回后出现；导出 4 张工作表——原有的 `异常单`、`待复核`、`全部结果` 保持不变，另加一张插件同款的 `订单` 分表（9 列公司模板，只写入插件实际查到的订单，未查到的单号只留在异常单三表中）。
 - **Premium Soft UI**：蓝白极简、柔和圆角、低饱和状态色；支持浅色 / 深色主题切换，主题偏好独立保存（`%LOCALAPPDATA%\OrderTracker\ui_theme.json`），不污染业务配置。
 - **自动更新**：启动后后台检查 GitHub Releases 最新版本；右下角低调显示版本号，有新版本时出现更新徽标。下载安装包并校验 SHA256 后，由用户确认再运行安装向导；失败或校验不通过会弹窗提示。
 
@@ -34,8 +34,8 @@ Windows 本地桌面程序：读取导出的订单 Excel → 筛选「已发货�
 - 系统：Windows 10 / 11（64 位）。
 - 浏览器：已安装 Google Chrome 或 Microsoft Edge（Playwright 使用系统浏览器，不额外打包内核）。
 - 从 Releases 下载对应版本的安装包，例如：
-  - `OrderTracker_Setup_v1.22.0.exe`（最新版；Release 资产用 ASCII 文件名，安装后程序仍为「物流异常单查询」）
-  - 历史版本 `OrderTracker_Setup_v1.19.0.exe`、`OrderTracker_Setup_v1.20.0.exe`、`OrderTracker_Setup_v1.21.1.exe` 同样发布在 Releases 中。
+  - `OrderTracker_Setup_v1.23.0.exe`（最新版；Release 资产用 ASCII 文件名，安装后程序仍为「物流异常单查询」）
+  - 历史版本 `OrderTracker_Setup_v1.19.0.exe`、`OrderTracker_Setup_v1.20.0.exe`、`OrderTracker_Setup_v1.21.1.exe`、`OrderTracker_Setup_v1.22.0.exe` 同样发布在 Releases 中。
 - 若从源码运行：Python 3.12，`pip install -r requirements.txt`，执行 `python main.py` 或 `run.bat`。
 
 ### 使用步骤
@@ -54,13 +54,14 @@ Windows 本地桌面程序：读取导出的订单 Excel → 筛选「已发货�
 - 页面仅有一条轨迹，且状态属于面单创建类（如 `Shipping Label Created`），不含 `In Transit`、`Delivered` 等后续状态 → **异常**（只有面单没有更新）。
 - 「严格模式」只把唯一一条轨迹且确认为面单创建的订单判为异常；多条轨迹或语义不确定的结果归为「待复核」。
 - 多次重试仍未拿到轨迹（验证码未处理、页面结构改版、超时等）→ 记录「查询失败，跳过」并继续下一个单号。
+- **失败补查（一轮）**：所有承运商初轮查询结束后，自动把「查询失败」的单号按承运商重新查一轮（验证码/拦截导致的失败也补查；人工主动点「跳过」的、没有承运商或跟踪号的不补查）。补查结果会替换原结果并刷新导出，不再追加重复行。
 
 ## POD 联动协议（本地桥）
 
 - 桌面端在 `127.0.0.1` 的 `47821–47830` 端口选择可用端口，提供本地 HTTP JSON API：`/api/ping`、`/api/hello`、`/api/poll`、`/api/progress`、`/api/result`。
 - 仅接受 `Origin: chrome-extension://…` 的扩展请求；要求插件协议版本与插件版本 `>= 1.8.0`。
 - 插件后台轮询本地桥获取任务，把异常单号分批在 Haloo POD 中查询后回传；未查到或出错的单号也会如实标注。
-- 合并导出：单张工作表。前 9 列保持 POD 模板列位：`时间 / 店铺名称 / 小组 / 运营人员 / 创建时间 / 商户订单号 / 物流单号 / 物流类别（公式） / 工厂`，其后追加原订单列与物流查询列；按物流单号左连接，POD 多订单会展开为多行，查不到的保留异常行并标注未查到。
+- 合并导出：工作簿包含 4 张工作表。`异常单`、`待复核`、`全部结果` 与原「导出异常结果」一致（原订单列 + 9 列查询结果）；`订单` 分表按 Haloo POD 插件导出的格式（9 列：`时间 / 店铺名称 / 小组 / 运营人员 / 创建时间 / 商户订单号 / 物流单号 / 物流类别（公式） / 工厂`，含冻结首行、筛选、字体边框样式），只写入插件实际查到的订单，按物流单号去重；POD 未查到的异常单不会在该表占位，仍保留在前三张表中。
 
 ## 数据与隐私
 
@@ -71,7 +72,7 @@ Windows 本地桌面程序：读取导出的订单 Excel → 筛选「已发货�
 ## 自动更新
 
 - 地址：`https://api.github.com/repos/yunyanyuweiji/order-tracker/releases/latest`。
-- 程序版本号见 `tracker/updater.py` 的 `APP_VERSION`（当前 `1.22.0`）。
+- 程序版本号见 `tracker/updater.py` 的 `APP_VERSION`（当前 `1.23.0`）。
 - 发现新版本后，右下角出现「发现新版本 vX」徽标，展开的更新窗展示更新说明；点击「下载安装包」后下载到 `%LOCALAPPDATA%\OrderTracker\updates`，通过 GitHub 提供的 SHA256 摘要（或同 Release 的校验和资产）校验；校验通过后由用户点击「运行安装包」启动安装向导。
 - 检查失败 / 下载失败 / 校验失败都会给出提示。
 
@@ -95,6 +96,7 @@ build_setup.bat     :: 需要 Inno Setup 6（ISCC.exe）；输出 dist\安装包
 | v1.20.0 | 慢网批量收工修复、GOFO/UPS 禁逐条单查、CORS 风控黄条、窗口自适应 |
 | v1.21.1 | POD 本地桥 + 扩展 v1.8.0 握手、POD 联动三按钮、Premium Soft UI 浅/深主题、图片图标 |
 | v1.22.0 | GitHub Releases 更新器（SHA256 校验 + 手动确认安装）、更新失败提示、版本号移到右下角、移除顶部「检查更新」按钮、公开脱敏源码 |
+| v1.23.0 | 全部查完后自动补查一轮失败单号、修复 USPS 最后一批查完仍冷却 60 秒、POD 合并导出改为原三张异常表 + 插件同款「订单」分表 |
 
 ## 设计规范
 

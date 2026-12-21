@@ -255,45 +255,17 @@ def export_results(outcomes: List[TrackOutcome], path: str) -> Dict[str, int]:
 
 
 # ---------------------------------------------------------------------------
-# 与 Haloo POD 插件合并导出（单表）
+# 与 Haloo POD 插件联动导出：原三张表 + 插件同款「订单」分表
 #
-# 前 9 列保持公司模板的列位（A 时间 … I 工厂），其中 H 物流类别与插件导出
-# 一样写成公式；后面追加异常单的完整信息和 POD 查询标记。以物流单号左连接：
-# POD 查到 1 个订单 → 1 行；查到多个 → 展开成多行；没查到 → 保留异常单行、
-# POD 列留空并标「未查到」。
+# 异常单/待复核/全部结果 与普通导出一致；「订单」分表只放插件实际查到的订单，
+# 列顺序、H 列公式、字体/配色/边框/冻结/筛选/列宽与 HalooPOD订单查询助手
+# v1.8.0 的 exportExcel() 保持一致。
 # ---------------------------------------------------------------------------
+POD_SHEET_NAME = "订单"
 POD_TEMPLATE_COLUMNS = [
     "时间", "店铺名称", "小组", "运营人员", "创建时间",
     "商户订单号", "物流单号", "物流类别", "工厂",
 ]
-POD_APPEND_COLUMNS = [
-    "平台", "店铺名称(原订单)", "订单状态", "订单产品总数", "订单编号", "产品ID",
-    "下单时间", "物流方式", "承运商", "查询结论", "轨迹条数", "最新轨迹",
-    "轨迹摘要", "备注", "是否异常", "是否需复核", "查询用时(秒)", "POD查询",
-]
-POD_MERGED_COLUMNS = POD_TEMPLATE_COLUMNS + POD_APPEND_COLUMNS
-
-# 原订单列 → 合并表里的列名；店铺名称与模板 B 列重名，故加后缀
-_ORIG_ORDER_COLUMNS = [
-    ("平台", "平台"),
-    ("店铺名称", "店铺名称(原订单)"),
-    ("订单状态", "订单状态"),
-    ("订单产品总数", "订单产品总数"),
-    ("订单编号", "订单编号"),
-    ("产品ID", "产品ID"),
-    ("下单时间", "下单时间"),
-    ("物流方式", "物流方式"),
-]
-
-_POD_WIDTHS = {
-    "时间": 7, "店铺名称": 28, "小组": 8, "运营人员": 10, "创建时间": 20,
-    "商户订单号": 30, "物流单号": 24, "物流类别": 10, "工厂": 8,
-    "平台": 10, "店铺名称(原订单)": 26, "订单状态": 10, "订单产品总数": 10,
-    "订单编号": 30, "产品ID": 18, "下单时间": 20, "物流方式": 12,
-    "承运商": 12, "查询结论": 28, "轨迹条数": 8, "最新轨迹": 44,
-    "轨迹摘要": 52, "备注": 26, "是否异常": 8, "是否需复核": 10,
-    "查询用时(秒)": 12, "POD查询": 10,
-}
 
 
 def _pod_formula(row_no: int) -> str:
@@ -331,80 +303,34 @@ def _pod_center(value: str) -> str:
     return text
 
 
-def build_pod_merged_records(outcomes: List[TrackOutcome], pod_rows,
-                             day_stamp: str = "") -> List[dict]:
-    """把异常单与 POD 返回的订单行按物流单号左连接，返回按列名组织的行。"""
-    clean_rows = _clean_pod_rows(pod_rows)
-    by_tracking: Dict[str, List[dict]] = {}
-    for row in clean_rows:
-        key = _norm_track(row["logisticsNo"])
-        if key:
-            by_tracking.setdefault(key, []).append(row)
+def _pod_visual_len(value) -> int:
+    if isinstance(value, dict):
+        return 0
+    text = "" if value is None else str(value)
+    return sum(2 if ord(ch) > 255 else 1 for ch in text)
 
-    anomalies = [o for o in (outcomes or []) if getattr(o, "is_anomaly", False)]
-    records: List[dict] = []
-    for outcome in anomalies:
-        job = outcome.job
-        tracking = re.sub(r"\s+", "", str(job.tracking_no or "").strip())
-        original = job.row if isinstance(job.row, dict) else {}
 
-        anomaly_info = {"物流单号": tracking, "POD查询": ""}
-        for src, dst in _ORIG_ORDER_COLUMNS:
-            value = original.get(src, "")
-            anomaly_info[dst] = "" if value is None else value
-        anomaly_info.update({
-            "承运商": outcome.carrier_label or "-",
-            "查询结论": VERDICT_TEXT.get(outcome.verdict, outcome.verdict),
-            "轨迹条数": len(outcome.events),
-            "最新轨迹": outcome.latest,
-            "轨迹摘要": outcome.digest,
-            "备注": outcome.note,
-            "是否异常": "是",
-            "是否需复核": "是" if outcome.review else "否",
-            "查询用时(秒)": round(outcome.elapsed, 1),
-        })
-
-        matched_rows = by_tracking.get(_norm_track(tracking), []) if tracking else []
-        if matched_rows:
-            for pod in matched_rows:
-                rec = {
-                    "时间": day_stamp,
-                    "店铺名称": pod["shopName"],
-                    "小组": "",
-                    "运营人员": "",
-                    "创建时间": pod["createTime"],
-                    "商户订单号": pod["merchantOrderNo"],
-                    "物流单号": tracking or pod["logisticsNo"],
-                    "物流类别": "",
-                    "工厂": _pod_center(pod["center"]),
-                }
-                rec.update(anomaly_info)
-                rec["POD查询"] = "已查到"
-                records.append(rec)
-        else:
-            rec = {
-                "时间": day_stamp,
-                "店铺名称": "",
-                "小组": "",
-                "运营人员": "",
-                "创建时间": "",
-                "商户订单号": "",
-                "物流单号": tracking,
-                "物流类别": "",
-                "工厂": "",
-            }
-            rec.update(anomaly_info)
-            rec["POD查询"] = "未查到"
-            records.append(rec)
-    return records
+def _pod_auto_widths(headers, rows, cap: int = 40) -> List[int]:
+    widths: List[int] = []
+    for i, header in enumerate(headers):
+        best = _pod_visual_len(header)
+        for row in rows:
+            length = _pod_visual_len(row[i] if i < len(row) else "")
+            if length > best:
+                best = length
+        widths.append(min(cap, max(8, best + 4)))
+    return widths
 
 
 def export_pod_merged(outcomes: List[TrackOutcome], pod_rows, path: str,
                       now=None) -> Dict[str, int]:
-    """导出 POD 合并结果（单表「合并结果」）。返回行数统计。"""
+    """导出：异常单 / 待复核 / 全部结果 + 插件同款「订单」分表。
+
+    「订单」分表只写插件实际查到的订单（未查到的异常单只留在异常单里）。
+    """
     import datetime as _dt
 
-    from openpyxl import Workbook
+    from openpyxl import load_workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
     from openpyxl.utils import get_column_letter
 
@@ -412,71 +338,73 @@ def export_pod_merged(outcomes: List[TrackOutcome], pod_rows, path: str,
         path += ".xlsx"
     now = now or _dt.datetime.now()
     day_stamp = f"{now.month}.{now.day}"
-    records = build_pod_merged_records(outcomes, pod_rows, day_stamp)
-    anomalies = [o for o in (outcomes or []) if getattr(o, "is_anomaly", False)]
-    clean_rows = _clean_pod_rows(pod_rows)
 
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "合并结果"
+    stats = export_results(outcomes, path)
+    wb = load_workbook(path)
+    ws = wb.create_sheet(POD_SHEET_NAME)
 
-    fonts = "微软雅黑"
-    thin = Side(style="thin", color="DCE5EF")
+    orders = [
+        row for row in _clean_pod_rows(pod_rows)
+        if row["logisticsNo"] or row["merchantOrderNo"] or row["createTime"] or row["shopName"]
+    ]
+
+    thin = Side(style="thin", color="D8E6FF")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
-    head_fill = PatternFill("solid", fgColor="3478D4")
-    head_font = Font(name=fonts, color="FFFFFF", bold=True, size=10)
-    body_font = Font(name=fonts, size=10)
-    center = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    left_wrap = Alignment(horizontal="left", vertical="center", wrap_text=True)
-    left_top = Alignment(horizontal="left", vertical="center", wrap_text=False)
+    head_fill = PatternFill("solid", fgColor="1266E8")
+    head_font = Font(name="宋体", size=11, bold=True, color="FFFFFF")
+    body_font = Font(name="宋体", size=11)
+    center = Alignment(horizontal="center", vertical="center")
 
     # 表头
-    for idx, col in enumerate(POD_MERGED_COLUMNS, start=1):
-        cell = ws.cell(row=1, column=idx, value=col)
-        cell.fill = head_fill
+    for c_idx, col in enumerate(POD_TEMPLATE_COLUMNS, start=1):
+        cell = ws.cell(row=1, column=c_idx, value=col)
         cell.font = head_font
-        cell.alignment = center
+        cell.fill = head_fill
         cell.border = border
-        ws.column_dimensions[get_column_letter(idx)].width = _POD_WIDTHS.get(col, 14)
-    ws.row_dimensions[1].height = 26
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = f"A1:{get_column_letter(len(POD_MERGED_COLUMNS))}{max(2, len(records) + 1)}"
+        cell.alignment = center
+    ws.row_dimensions[1].height = 24
 
-    # 需要按文本存储的长编号列（防止 18 位单号变科学计数法）
-    text_cols = {"商户订单号", "物流单号", "商户订单号", "订单编号", "产品ID"}
-    template_cols = set(POD_TEMPLATE_COLUMNS)
-    wrap_cols = {"最新轨迹", "轨迹摘要", "备注", "查询结论", "店铺名称(原订单)"}
-
-    for r_idx, rec in enumerate(records, start=2):
-        for c_idx, col in enumerate(POD_MERGED_COLUMNS, start=1):
-            if col == "物流类别":
-                value = _pod_formula(r_idx)
-            else:
-                value = rec.get(col, "")
+    width_rows = []
+    for r_idx, row in enumerate(orders, start=2):
+        values = [
+            day_stamp,
+            row["shopName"],
+            "",
+            "",
+            row["createTime"],
+            row["merchantOrderNo"],
+            row["logisticsNo"],
+            _pod_formula(r_idx),
+            _pod_center(row["center"]),
+        ]
+        width_rows.append([values[0], values[1], "", "", values[4], values[5], values[6], None, values[8]])
+        for c_idx, value in enumerate(values, start=1):
             cell = ws.cell(row=r_idx, column=c_idx, value=value)
             cell.font = body_font
             cell.border = border
-            if col in text_cols:
+            cell.alignment = center
+            if c_idx != 8:
                 cell.number_format = "@"
-                cell.value = "" if value is None else str(value)
-                cell.alignment = center if col in ("物流单号",) else left_top
-            elif col in wrap_cols:
-                cell.alignment = left_wrap
-            elif col in template_cols:
-                cell.alignment = center
-            else:
-                cell.alignment = left_top
 
+    widths = _pod_auto_widths(POD_TEMPLATE_COLUMNS, width_rows, cap=40)
+    for i, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(i)].width = width
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = "A1:I1"
+    ws.sheet_format.defaultRowHeight = 18
+    try:
+        wb.calculation.fullCalcOnLoad = True
+    except Exception:  # noqa: BLE001
+        pass
     wb.save(path)
-    matched_numbers = 0
-    by_tracking = {_norm_track(r["logisticsNo"]) for r in clean_rows if r["logisticsNo"]}
-    for outcome in anomalies:
-        if _norm_track(outcome.job.tracking_no) in by_tracking:
-            matched_numbers += 1
+
+    by_tracking = {_norm_track(row["logisticsNo"]) for row in orders if row["logisticsNo"]}
+    anomalies = [o for o in (outcomes or []) if getattr(o, "is_anomaly", False)]
+    anomaly_numbers = {_norm_track(o.job.tracking_no) for o in anomalies if _norm_track(o.job.tracking_no)}
+    matched = len(anomaly_numbers & by_tracking)
     return {
-        "合并行": len(records),
-        "异常单": len(anomalies),
-        "匹配单号": matched_numbers,
-        "未查到": len(anomalies) - matched_numbers,
-        "POD订单": len(clean_rows),
+        **stats,
+        "订单": len(orders),
+        "匹配单号": matched,
+        "未查到": len(anomaly_numbers) - matched,
     }
